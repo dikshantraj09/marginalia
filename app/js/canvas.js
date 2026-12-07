@@ -19,9 +19,13 @@ import { showUndoToast } from './modal.js';
 // label ("Supports", "Contradicts", ...) set from the picker menu that
 // opens after a link is made or when an existing thread is clicked.
 
-function truncateName(name) {
-  const base = name.replace(/\.pdf$/i, '');
-  return base.length > 22 ? base.slice(0, 22) + '…' : base;
+// Source label on a card: the PDF name shrinks with an ellipsis (CSS) so a
+// long filename can't push the page number or the card's buttons out of
+// the card; the page number itself never shrinks.
+function pageTagInner(docName, page) {
+  return (docName
+    ? '<span class="page-tag-name">' + escapeAttr(docName.replace(/\.pdf$/i, '')) + '</span><span class="page-tag-sep">·</span>'
+    : '') + '<span class="page-tag-page">p.' + page + '</span>';
 }
 const DOWNLOAD_ICON =
   '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" ' +
@@ -108,6 +112,7 @@ export default class NotesCanvas {
     this._menuEl = null;
     this._wirePanning();
     this._ensureMarker();
+    this._buildMinimap();
   }
 
   setCanvas(canvasId, cards, links) {
@@ -144,6 +149,7 @@ export default class NotesCanvas {
     // once, not just read one comfortably, so it needs more headroom.
     this.zoom = Math.min(2, Math.max(0.15, z));
     this.zoomHost.style.zoom = this.zoom;
+    if (this._minimapThrottle) this._minimapThrottle.call();
     if (this.cb.onZoomChange) this.cb.onZoomChange(this.zoom);
     return this.zoom;
   }
@@ -173,6 +179,7 @@ export default class NotesCanvas {
     // but this layer isn't zoomed, so they're scaled up to real screen px
     // here to match how far the (zoomed) content actually just moved.
     this.canvasEl.style.backgroundPosition = (x * this.zoom) + 'px ' + (y * this.zoom) + 'px';
+    if (this._minimapThrottle) this._minimapThrottle.call();
   }
 
   // Drag on empty canvas background (not a card, not a link thread) pans
@@ -227,6 +234,7 @@ export default class NotesCanvas {
       if (e.button !== undefined && e.button !== 0) return;
       if (e.target.closest('.card')) return; // card's own handler owns this gesture
       if (e.target.closest('.link-menu')) return;
+      if (e.target.closest('.minimap')) return;
       // A link thread's own hit-path or label owns clicks on itself (to open
       // the picker menu) — starting a pan here would call setPointerCapture
       // on the canvas, which retargets the resulting `click` event to the
@@ -380,6 +388,7 @@ export default class NotesCanvas {
 
   _updateEmptyState() {
     this.emptyEl.style.display = this.cards.length ? 'none' : 'block';
+    if (this._minimapThrottle) this._minimapThrottle.call();
   }
 
   addExcerptCard({ docId, docName, page, rects, text, image }) {
@@ -404,20 +413,161 @@ export default class NotesCanvas {
     this.cards.push(card);
     this._renderCard(card);
     this._updateEmptyState();
+    const newEl = this.cardEls.get(card.id);
+    if (newEl) newEl.classList.add('card-flash'); // lands in view; a brief glow says where
     if (this.cb.onCardAdded) this.cb.onCardAdded(card);
     return card;
   }
 
-  // Lay new cards out in a simple grid, wide and tall enough that a card
-  // with a couple of lines of note text won't overlap its neighbors. This
-  // is only a starting position — the point of a freeform canvas is that
-  // the user can drag from here.
+  // New cards land in the middle of whatever part of the canvas is on
+  // screen right now, nudged outward ring by ring (in card-sized steps)
+  // until they don't overlap an existing card, so a fresh excerpt is
+  // always somewhere you can see it instead of at a fixed spot you may
+  // have panned far away from. Only a starting position; drag from here.
   _claimPosition() {
-    const COLS = 5, COL_W = 240, ROW_H = 190;
-    const index = this.cards.length;
-    const col = index % COLS;
-    const row = Math.floor(index / COLS);
-    return { x: MARGIN + col * COL_W, y: MARGIN + row * ROW_H };
+    const W = 200, H = 190, GAP = 24; // H: a card with a line or two of note
+    const vw = this.canvasEl.clientWidth / this.zoom;
+    const vh = this.canvasEl.clientHeight / this.zoom;
+    const boxes = this._cardBoxes();
+    if (vw < 80 || vh < 80) {
+      // Notes pane collapsed or not laid out yet: fall back to a grid.
+      const i = this.cards.length;
+      return { x: MARGIN + (i % 5) * 240, y: MARGIN + Math.floor(i / 5) * 190 };
+    }
+    const view = { x: -this.pan.x, y: -this.pan.y, w: vw, h: vh };
+    const cx = view.x + vw / 2 - W / 2, cy = view.y + vh / 2 - H / 2;
+    const free = (x, y) => !boxes.some((b) =>
+      x < b.x + b.w + GAP && x + W + GAP > b.x && y < b.y + b.h + GAP && y + H + GAP > b.y);
+    const inView = (x, y) => x >= view.x && y >= view.y && x + W <= view.x + vw && y + H <= view.y + vh;
+    const sx = W + GAP, sy = H + GAP;
+    for (const needVisible of [true, false]) {
+      for (let r = 0; r <= 8; r++) {
+        for (let j = -r; j <= r; j++) {
+          for (let i = -r; i <= r; i++) {
+            if (Math.max(Math.abs(i), Math.abs(j)) !== r) continue;
+            const x = cx + i * sx, y = cy + j * sy;
+            if ((!needVisible || inView(x, y)) && free(x, y)) return { x: Math.round(x), y: Math.round(y) };
+          }
+        }
+      }
+    }
+    const n = this.cards.length % 8; // crowded everywhere: cascade
+    return { x: Math.round(cx + n * 24), y: Math.round(cy + n * 24) };
+  }
+
+  // World-space boxes of every card on the canvas (size from the rendered
+  // element when there is one; a typical card size otherwise).
+  _cardBoxes() {
+    return this.cards.map((c) => {
+      const el = this.cardEls.get(c.id);
+      return { x: c.x, y: c.y, w: (el && el.offsetWidth) || 200, h: (el && el.offsetHeight) || 150 };
+    });
+  }
+
+  // Pans (smoothly) so the card sits in the middle of the view, then
+  // flashes it. Used when a highlight in the PDF is clicked, and for newly
+  // pulled cards.
+  focusCard(id) {
+    const c = this.cards.find((x) => x.id === id);
+    const el = this.cardEls.get(id);
+    if (!c || !el) return;
+    const vw = this.canvasEl.clientWidth / this.zoom;
+    const vh = this.canvasEl.clientHeight / this.zoom;
+    this._animatePan(-(c.x + el.offsetWidth / 2 - vw / 2), -(c.y + el.offsetHeight / 2 - vh / 2));
+    el.classList.remove('card-flash');
+    void el.offsetWidth;
+    el.classList.add('card-flash');
+  }
+
+  _animatePan(tx, ty) {
+    cancelAnimationFrame(this._panAnim);
+    const fx = this.pan.x, fy = this.pan.y;
+    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) { this._setPan(tx, ty); return; }
+    const t0 = performance.now(), dur = 320;
+    const step = (now) => {
+      const k = Math.min(1, (now - t0) / dur);
+      const e = 1 - Math.pow(1 - k, 3);
+      this._setPan(fx + (tx - fx) * e, fy + (ty - fy) * e);
+      if (k < 1) this._panAnim = requestAnimationFrame(step);
+    };
+    this._panAnim = requestAnimationFrame(step);
+  }
+
+  // ---------- minimap ----------
+  // A small overview in the corner: every card as a block, the current
+  // view as an outline. Click or drag on it to move the view there.
+  _buildMinimap() {
+    const wrap = document.createElement('div');
+    wrap.className = 'minimap';
+    wrap.hidden = true;
+    wrap.title = 'Overview: click or drag to move around';
+    const cv = document.createElement('canvas');
+    wrap.appendChild(cv);
+    this.canvasEl.appendChild(wrap);
+    this._mm = { wrap, cv, t: null, dragging: false };
+    this._minimapThrottle = rafThrottle(() => this._drawMinimap());
+    const toWorld = (e) => {
+      const r = cv.getBoundingClientRect(), t = this._mm.t;
+      return { x: (e.clientX - r.left - t.ox) / t.scale + t.minX, y: (e.clientY - r.top - t.oy) / t.scale + t.minY };
+    };
+    const centerOn = (e) => {
+      if (!this._mm.t) return;
+      const w = toWorld(e);
+      const vw = this.canvasEl.clientWidth / this.zoom, vh = this.canvasEl.clientHeight / this.zoom;
+      this._setPan(-(w.x - vw / 2), -(w.y - vh / 2));
+    };
+    wrap.addEventListener('pointerdown', (e) => {
+      e.stopPropagation();
+      e.preventDefault();
+      cancelAnimationFrame(this._panAnim);
+      this._mm.dragging = true; // freezes the overview's scale while dragging
+      try { wrap.setPointerCapture(e.pointerId); } catch (err) { /* ignore */ }
+      centerOn(e);
+    });
+    wrap.addEventListener('pointermove', (e) => { if (this._mm.dragging) centerOn(e); });
+    const end = () => { if (this._mm.dragging) { this._mm.dragging = false; this._minimapThrottle.call(); } };
+    wrap.addEventListener('pointerup', end);
+    wrap.addEventListener('pointercancel', end);
+    if ('ResizeObserver' in window) new ResizeObserver(() => this._minimapThrottle.call()).observe(this.canvasEl);
+  }
+
+  _drawMinimap() {
+    const mm = this._mm;
+    if (!mm) return;
+    const show = this.cards.length > 0 && this.canvasEl.clientWidth > 260 && this.canvasEl.clientHeight > 200;
+    mm.wrap.hidden = !show;
+    if (!show) { mm.t = null; return; }
+    const vw = this.canvasEl.clientWidth / this.zoom, vh = this.canvasEl.clientHeight / this.zoom;
+    const view = { x: -this.pan.x, y: -this.pan.y, w: vw, h: vh };
+    const boxes = this._cardBoxes();
+    const cw = mm.wrap.clientWidth, ch = mm.wrap.clientHeight;
+    if (!mm.dragging || !mm.t) {
+      let minX = view.x, minY = view.y, maxX = view.x + vw, maxY = view.y + vh;
+      for (const b of boxes) {
+        minX = Math.min(minX, b.x); minY = Math.min(minY, b.y);
+        maxX = Math.max(maxX, b.x + b.w); maxY = Math.max(maxY, b.y + b.h);
+      }
+      const pad = 40;
+      minX -= pad; minY -= pad; maxX += pad; maxY += pad;
+      const scale = Math.min(cw / (maxX - minX), ch / (maxY - minY));
+      mm.t = { scale, minX, minY, ox: (cw - (maxX - minX) * scale) / 2, oy: (ch - (maxY - minY) * scale) / 2 };
+    }
+    const t = mm.t;
+    const dpr = window.devicePixelRatio || 1;
+    if (mm.cv.width !== Math.round(cw * dpr)) mm.cv.width = Math.round(cw * dpr);
+    if (mm.cv.height !== Math.round(ch * dpr)) mm.cv.height = Math.round(ch * dpr);
+    const ctx = mm.cv.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, cw, ch);
+    const css = getComputedStyle(this.canvasEl);
+    const X = (x) => t.ox + (x - t.minX) * t.scale, Y = (y) => t.oy + (y - t.minY) * t.scale;
+    ctx.fillStyle = css.getPropertyValue('--accent').trim() || '#C98A2E';
+    ctx.globalAlpha = 0.75;
+    for (const b of boxes) ctx.fillRect(X(b.x), Y(b.y), Math.max(2, b.w * t.scale), Math.max(2, b.h * t.scale));
+    ctx.globalAlpha = 1;
+    ctx.strokeStyle = css.getPropertyValue('--ink').trim() || '#221F1B';
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(X(view.x), Y(view.y), vw * t.scale, vh * t.scale);
   }
 
   _renderCard(c) {
@@ -471,9 +621,8 @@ export default class NotesCanvas {
 
     const meta = document.createElement('div');
     meta.className = 'meta';
-    const sourceLabel = (c.docName ? truncateName(c.docName) + ' · ' : '') + 'p.' + c.page;
     meta.innerHTML =
-      '<span class="page-tag" title="' + escapeAttr(c.docName || '') + ', page ' + c.page + '">' + escapeAttr(sourceLabel) + '</span>' +
+      '<span class="page-tag" title="' + escapeAttr(c.docName || '') + ', page ' + c.page + '">' + pageTagInner(c.docName, c.page) + '</span>' +
       '<span class="card-actions">' +
       (c.image ? '<span class="dl" role="button" tabindex="0" title="Download image" aria-label="Download this image">' + DOWNLOAD_ICON + '</span>' : '') +
       '<span class="del" role="button" tabindex="0" title="Remove" aria-label="Remove this card">✕</span>' +
@@ -485,6 +634,7 @@ export default class NotesCanvas {
     el.appendChild(meta);
     this.inner.appendChild(el);
     this.cardEls.set(c.id, el);
+    if (this._minimapThrottle) this._minimapThrottle.call();
 
     this._wireCard(el, c, note, meta.querySelector('.link-nub'), meta.querySelector('.del'));
 
@@ -572,6 +722,7 @@ export default class NotesCanvas {
       el.style.left = c.x + 'px';
       el.style.top = c.y + 'px';
       linkRedrawThrottle.call();
+      this._minimapThrottle.call();
     });
     const endDrag = () => {
       if (dragging && moved && mode === 'drag') {
@@ -748,7 +899,7 @@ export default class NotesCanvas {
       const el = this.cardEls.get(c.id);
       const tag = el && el.querySelector('.page-tag');
       if (tag) {
-        tag.textContent = truncateName(newName) + ' · p.' + c.page;
+        tag.innerHTML = pageTagInner(newName, c.page);
         tag.title = newName + ', page ' + c.page;
       }
     });
@@ -761,6 +912,7 @@ export default class NotesCanvas {
     const el = this.cardEls.get(c.id);
     if (el) el.remove();
     this.cardEls.delete(c.id);
+    this._minimapThrottle.call();
     this._closeLinkMenu();
     this._drawLinks();
     this._updateEmptyState();

@@ -68,7 +68,13 @@ const pdfView = new PdfView(
   pdfPagesEl,
   pullBtn,
   () => {}, // pullBtn positioning is handled internally by PdfView
-  (card) => pdfView.jumpToCard(card) // clicking a highlight in the page just flashes it
+  // Clicking a highlight in the page flashes it there AND brings its card
+  // into view on the notes canvas, so the link works in both directions.
+  (card) => {
+    pdfView.jumpToCard(card);
+    if (canvasWrapEl.classList.contains('collapsed')) setNotesCollapsed(false);
+    requestAnimationFrame(() => canvas.focusCard(card.id));
+  }
 );
 pdfView.onPageChange = (pageNum) => {
   if (document.activeElement !== pageInput) pageInput.value = pageNum;

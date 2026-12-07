@@ -1610,3 +1610,37 @@ button { font-family: inherit; }
   padding: 18px 26px;
   box-shadow: 0 18px 40px -20px var(--card-shadow);
 }
+
+/* ---------- card source label: long PDF names ellipsize ---------- */
+.card .meta { gap: 8px; }
+.card .page-tag { display: flex; align-items: baseline; gap: 4px; min-width: 0; flex: 1 1 auto; }
+.card .page-tag-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.card .page-tag-sep, .card .page-tag-page { flex-shrink: 0; white-space: nowrap; }
+
+/* ---------- card focus glow (new card, or reached from a PDF highlight) ---------- */
+.card.card-flash { animation: card-flash 1.4s ease; }
+@keyframes card-flash {
+  0%, 35% { box-shadow: 0 0 0 3px var(--accent), 0 6px 16px -8px var(--card-shadow); }
+  100% { box-shadow: 0 0 0 0 transparent, 0 6px 16px -8px var(--card-shadow); }
+}
+@media (prefers-reduced-motion: reduce) { .card.card-flash { animation-duration: .01s; } }
+
+/* ---------- canvas minimap (canvas.js) ---------- */
+.minimap {
+  position: absolute;
+  right: 12px;
+  bottom: 12px;
+  z-index: 6;
+  width: 168px;
+  height: 112px;
+  background: color-mix(in srgb, var(--card-bg) 90%, transparent);
+  border: 1px solid var(--rule);
+  border-radius: 8px;
+  box-shadow: 0 10px 24px -16px var(--card-shadow);
+  cursor: pointer;
+  touch-action: none;
+  overflow: hidden;
+}
+.minimap[hidden] { display: none; }
+.minimap canvas { display: block; width: 100%; height: 100%; }
+@media (max-width: 640px) { .minimap { width: 120px; height: 80px; right: 8px; bottom: 8px; } }
